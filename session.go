@@ -78,6 +78,11 @@ type Session struct {
 	streams            map[uint32]*Stream
 	inflight           map[uint32]struct{}
 	streamLock         sync.Mutex
+	policy             *IdlePolicy
+	emptySince         time.Time
+	idleTimer          *time.Timer
+	generation         uint64
+	retiring           bool
 
 	// synCh acts like a semaphore. It is sized to the AcceptBacklog which
 	// is assumed to be symmetric between the client and server. This allows
@@ -151,6 +156,7 @@ func newSession(config *Config, conn net.Conn, client bool, readBuf int, newMemo
 		s.nextStreamID = 1
 	} else {
 		s.nextStreamID = 2
+		s.observeServer()
 	}
 	if config.EnableKeepAlive {
 		s.startKeepalive()
@@ -231,6 +237,13 @@ GET_ID:
 	// Register the stream
 	stream := newStream(s, id, streamInit, initialStreamWindow, span)
 	s.streamLock.Lock()
+	if s.retiring || s.IsClosed() {
+		s.streamLock.Unlock()
+		span.Done()
+		<-s.synCh
+		return nil, ErrSessionShutdown
+	}
+	s.cancelIdle()
 	s.streams[id] = stream
 	s.inflight[id] = struct{}{}
 	s.streamLock.Unlock()
@@ -329,6 +342,7 @@ func (s *Session) close(shutdownErr error, sendGoAway bool, errCode uint32) erro
 	}
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
+	s.stopObservation()
 	for id, stream := range s.streams {
 		stream.forceClose(resetErr)
 		delete(s.streams, id)
@@ -864,6 +878,10 @@ func (s *Session) incomingStream(id uint32) error {
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
 
+	if s.retiring || s.IsClosed() {
+		span.Done()
+		return ErrSessionShutdown
+	}
 	// Check if stream already exists
 	if _, ok := s.streams[id]; ok {
 		s.logger.Printf("[ERR] yamux: duplicate stream declared")
@@ -884,6 +902,7 @@ func (s *Session) incomingStream(id uint32) error {
 
 	s.numIncomingStreams++
 	// Register the stream
+	s.cancelIdle()
 	s.streams[id] = stream
 
 	// Check if we've exceeded the backlog
@@ -932,6 +951,9 @@ func (s *Session) deleteStream(id uint32) {
 		}
 	}
 	delete(s.streams, id)
+	if len(s.streams) == 0 {
+		s.armIdle()
+	}
 	str.memorySpan.Done()
 }
 
